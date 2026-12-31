@@ -1,0 +1,27 @@
+# Ignore build output directories at any depth, including build-* variants
+build*/
+**/build*/
+
+# Ignore compiled libraries and intermediate files
+lib/
+**/lib/
+*.o
+*.so
+*.so.*
+*.a
+*.gch
+*.pch
+*.gcda
+*.gcno
+__pycache__/
+
+# Ignore generated example executables and legacy root build outputs
+/example/testclient
+/example/testserver
+/Connector
+/CurrentThread
+/EventLoopThreadPoll
+/Socket
+/Thread
+/Timer
+/Timestamp

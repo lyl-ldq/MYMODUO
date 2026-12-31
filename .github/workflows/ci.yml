@@ -1,0 +1,48 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    # GitHub Actions 支持 Ubuntu 26.04；本机 WSL 也是 Ubuntu 26.04。CI 尚未实际运行。
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install GCC 13
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y software-properties-common
+          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          sudo apt-get update
+          sudo apt-get install -y g++-13 cmake make libgtest-dev
+
+      - name: Configure C++20 build
+        run: >-
+          cmake -S . -B build-ci
+          -DCMAKE_CXX_COMPILER=g++-13
+          -DCMAKE_BUILD_TYPE=Debug
+
+      - name: Build library and Echo examples
+        run: cmake --build build-ci --parallel
+
+      - name: Run tests
+        run: ctest --test-dir build-ci --output-on-failure
+
+      - name: Configure ASan and UBSan build
+        run: >-
+          cmake -S . -B build-ci-sanitized
+          -DCMAKE_CXX_COMPILER=g++-13
+          -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build ASan and UBSan targets
+        run: cmake --build build-ci-sanitized --parallel
+
+      - name: Run ASan and UBSan tests
+        run: ctest --test-dir build-ci-sanitized --output-on-failure
