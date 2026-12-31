@@ -29,7 +29,8 @@ TcpServer::TcpServer(EventLoop *loop, const InetAddress &listenAddr, const std::
       connectionCallback_(),
       messageCallback_(),
       nextConnId_(1),
-      started_(0) {
+      started_(0),
+      stopping_(false) {
     acceptor_->setNewConnectionCallback(
         std::bind(&TcpServer::newConnection, this, std::placeholders::_1, std::placeholders::_2));
 }
@@ -47,12 +48,24 @@ void TcpServer::setThreadNum(int numThread) {
     threadPoll_->setThreadNum(numThread);
 }
 void TcpServer::start() {
-    if (started_++ == 0)
+    if (!stopping_.load() && started_++ == 0)
     {
         threadPoll_->start(threadInitCallback_);
         loop_->runInLoop(std::bind(&Acceptor::listen, acceptor_.get()));
     }
 }
+
+void TcpServer::stop() {
+    if (stopping_.exchange(true))
+    {
+        return;
+    }
+
+    // Always defer destruction: stop() can be called from the accept callback
+    // itself, where immediately destroying Acceptor would invalidate its stack.
+    loop_->queueInLoop([this] { acceptor_.reset(); });
+}
+
 void TcpServer::newConnection(int sockfd, const InetAddress &peerAddr) {
     EventLoop *ioLoop = threadPoll_->getNextLoop();
     char buf[64];

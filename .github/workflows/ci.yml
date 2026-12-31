@@ -18,19 +18,34 @@ jobs:
           sudo apt-get install -y software-properties-common
           sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
           sudo apt-get update
-          sudo apt-get install -y g++-13 cmake make libgtest-dev
+          sudo apt-get install -y g++-13 cmake make libgtest-dev googletest
+
+      - name: Build GoogleTest with GCC 13
+        run: |
+          cmake -S /usr/src/googletest -B build-ci-googletest \
+            -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/gtest-gcc13"
+          cmake --build build-ci-googletest --parallel
+          cmake --install build-ci-googletest
 
       - name: Configure C++20 build
         run: >-
           cmake -S . -B build-ci
           -DCMAKE_CXX_COMPILER=g++-13
           -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/gtest-gcc13"
 
       - name: Build library and Echo examples
         run: cmake --build build-ci --parallel
 
       - name: Run tests
         run: ctest --test-dir build-ci --output-on-failure
+
+      - name: Run wheel timer tests
+        run: ctest --test-dir build-ci --output-on-failure
+        env:
+          MUDUO_TIMER_TYPE: wheel
 
       - name: Configure ASan and UBSan build
         run: >-
@@ -40,9 +55,15 @@ jobs:
           -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
           -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
           -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/gtest-gcc13"
 
       - name: Build ASan and UBSan targets
         run: cmake --build build-ci-sanitized --parallel
 
       - name: Run ASan and UBSan tests
         run: ctest --test-dir build-ci-sanitized --output-on-failure
+
+      - name: Run ASan and UBSan wheel timer tests
+        run: ctest --test-dir build-ci-sanitized --output-on-failure
+        env:
+          MUDUO_TIMER_TYPE: wheel

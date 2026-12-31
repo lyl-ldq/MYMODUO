@@ -122,7 +122,11 @@ void TimerQueue::handleRead() {
 
     for (const Entry &it : expired)
     {
-        it.second->run();
+        ActiveTimer timer(it.second, it.second->sequence());
+        if (cancelingTimers_.find(timer) == cancelingTimers_.end())
+        {
+            it.second->run();
+        }
     }
     callinExpiredTimers_ = false;
 

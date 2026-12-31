@@ -33,6 +33,9 @@ public:
     void setWriteCompleteCallback(const WriteCompleteCallback &cb) { writeCompleteCallback_ = cb; }
 
     void start();
+    // Asynchronously stop accepting new connections. Keep the server alive
+    // until the base EventLoop has processed the queued stop operation.
+    void stop();
 
 private:
     void newConnection(int sockfd, const InetAddress &peerAddr);
@@ -56,6 +59,7 @@ private:
     ThreadInitCallback threadInitCallback_;
 
     std::atomic_int32_t started_;
+    std::atomic_bool stopping_;
 
     int nextConnId_;
 

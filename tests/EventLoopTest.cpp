@@ -2,6 +2,8 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
 #include <future>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -14,6 +16,8 @@
 #include "mymuduo/Buffer.h"
 #include "mymuduo/Inetaddress.h"
 #include "mymuduo/TcpServer.h"
+#include "mymuduo/Timestamp.h"
+#include "mymuduo/WheelTimerQueue.h"
 
 TEST(EventLoopTest, queuedCallbacksRunOnceOnLoopThread) {
     std::promise<EventLoop *> loopPromise;
@@ -89,7 +93,179 @@ TEST(EventLoopTest, timersFireAndRepeatingTimerCanBeCancelled) {
     EXPECT_EQ(cancelledCount, 0);
 }
 
-TEST(TcpServerTest, echoesPayloadAndHandlesPeerDisconnect) {
+TEST(EventLoopTest, callbackCanCancelAnotherExpiredTimerBeforeItStarts) {
+    std::promise<std::pair<int, int>> resultPromise;
+    auto result = resultPromise.get_future();
+
+    std::thread loopThread([&] {
+        EventLoop loop;
+        int firstCount = 0;
+        int cancelledCount = 0;
+        const Timestamp firstExpiration = addTime(Timestamp::now(), 0.02);
+        const Timestamp secondExpiration = addTime(firstExpiration, 0.01);
+        TimerId secondTimer;
+
+        loop.runAt(firstExpiration, [&] {
+            ++firstCount;
+            loop.cancle(secondTimer);
+        });
+        secondTimer = loop.runAt(secondExpiration, [&] { ++cancelledCount; });
+        loop.runAt(addTime(secondExpiration, 0.01), [&] {
+            resultPromise.set_value({firstCount, cancelledCount});
+            loop.quit();
+        });
+
+        // Let both timers expire before the event loop collects its expired batch.
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        loop.loop();
+    });
+
+    const auto [firstCount, cancelledCount] = result.get();
+    loopThread.join();
+
+    EXPECT_EQ(firstCount, 1);
+    EXPECT_EQ(cancelledCount, 0);
+}
+
+TEST(EventLoopTest, cancellationAfterRepeatingCallbackStartsAllowsItToFinish) {
+    std::promise<std::pair<EventLoop *, TimerId>> readyPromise;
+    auto ready = readyPromise.get_future();
+    std::promise<void> callbackEnteredPromise;
+    auto callbackEntered = callbackEnteredPromise.get_future();
+    std::promise<void> releaseCallbackPromise;
+    auto releaseCallback = releaseCallbackPromise.get_future().share();
+    std::promise<int> finishedPromise;
+    auto finished = finishedPromise.get_future();
+    std::atomic<int> callbackCount{0};
+
+    std::thread loopThread([&] {
+        EventLoop loop;
+        TimerId timer = loop.runEvery(0.01, [&] {
+            const int count = callbackCount.fetch_add(1) + 1;
+            if (count == 1) {
+                callbackEnteredPromise.set_value();
+                releaseCallback.wait();
+            }
+        });
+        readyPromise.set_value({&loop, timer});
+        loop.loop();
+    });
+
+    const auto [loop, timer] = ready.get();
+    const bool entered = callbackEntered.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    if (entered) {
+        loop->cancle(timer);
+        loop->queueInLoop([&] {
+            // This runs after cancellation and after the already-entered callback returns.
+            finishedPromise.set_value(callbackCount.load());
+            loop->quit();
+        });
+    } else {
+        loop->queueInLoop([loop] { loop->quit(); });
+    }
+    releaseCallbackPromise.set_value();
+
+    const bool finishedInTime = finished.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    loopThread.join();
+
+    EXPECT_TRUE(entered);
+    EXPECT_TRUE(finishedInTime);
+    if (finishedInTime) EXPECT_EQ(finished.get(), 1);
+}
+
+TEST(WheelTimerQueueTest, cascadesAcrossFirstSecondAndThirdLevelBoundaries) {
+    constexpr int64_t firstLevelSize = 1 << 10;
+    constexpr int64_t thirdLevelSpan = firstLevelSize * 60;
+
+    int64_t fakeNow = Timestamp::now().microSecondsSinceEpoch() / 1000;
+    fakeNow = (fakeNow / thirdLevelSpan) * thirdLevelSpan + thirdLevelSpan - 2;
+    EventLoop loop;
+    WheelTimerQueue wheel(&loop, [&fakeNow] { return fakeNow; });
+
+    int firstLevelCount = 0;
+    int secondLevelCount = 0;
+    int thirdLevelCount = 0;
+    const int64_t start = fakeNow;
+
+    wheel.addTimer([&] { ++firstLevelCount; }, Timestamp((start + 4) * 1000), 0.0);
+    wheel.addTimer([&] { ++secondLevelCount; }, Timestamp((start + firstLevelSize + 1) * 1000), 0.0);
+    wheel.addTimer([&] { ++thirdLevelCount; }, Timestamp((start + thirdLevelSpan + 1) * 1000), 0.0);
+
+    fakeNow = start + thirdLevelSpan + 2;
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    wheel.handleRead();
+
+    EXPECT_EQ(firstLevelCount, 1);
+    EXPECT_EQ(secondLevelCount, 1);
+    EXPECT_EQ(thirdLevelCount, 1);
+}
+
+TEST(WheelTimerQueueTest, callbackCanCancelNextTimerInSameBucket) {
+    int64_t fakeNow = Timestamp::now().microSecondsSinceEpoch() / 1000;
+    EventLoop loop;
+    WheelTimerQueue wheel(&loop, [&fakeNow] { return fakeNow; });
+    int firstCount = 0;
+    int cancelledCount = 0;
+    TimerId cancelledTimer;
+    const Timestamp expiration((fakeNow + 1) * 1000);
+
+    wheel.addTimer([&] {
+        ++firstCount;
+        wheel.cancel(cancelledTimer);
+    }, expiration, 0.0);
+    cancelledTimer = wheel.addTimer([&] { ++cancelledCount; }, expiration, 0.0);
+
+    fakeNow += 2;
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    wheel.handleRead();
+
+    EXPECT_EQ(firstCount, 1);
+    EXPECT_EQ(cancelledCount, 0);
+}
+
+TEST(WheelTimerQueueTest, addingTimerAfterLoopDelayDoesNotFireEarly) {
+    int64_t fakeNow = Timestamp::now().microSecondsSinceEpoch() / 1000;
+    EventLoop loop;
+    WheelTimerQueue wheel(&loop, [&fakeNow] { return fakeNow; });
+    int callbackCount = 0;
+
+    fakeNow += 100; // Simulate a loop whose logical wheel tick has not caught up.
+    wheel.addTimer([&] { ++callbackCount; }, Timestamp((fakeNow + 10) * 1000), 0.0);
+
+    fakeNow += 5;
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    wheel.handleRead();
+    EXPECT_EQ(callbackCount, 0);
+
+    fakeNow += 6;
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    wheel.handleRead();
+    EXPECT_EQ(callbackCount, 1);
+}
+
+TEST(WheelTimerQueueTest, staleTimerIdDoesNotCancelLaterTimer) {
+    int64_t fakeNow = Timestamp::now().microSecondsSinceEpoch() / 1000;
+    EventLoop loop;
+    WheelTimerQueue wheel(&loop, [&fakeNow] { return fakeNow; });
+    int oldCallbackCount = 0;
+    int replacementCallbackCount = 0;
+
+    TimerId oldTimer = wheel.addTimer([&] { ++oldCallbackCount; }, Timestamp((fakeNow + 1) * 1000), 0.0);
+    fakeNow += 2;
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    wheel.handleRead();
+    ASSERT_EQ(oldCallbackCount, 1);
+
+    wheel.addTimer([&] { ++replacementCallbackCount; }, Timestamp((fakeNow + 10) * 1000), 0.0);
+    wheel.cancel(oldTimer);
+    fakeNow += 11;
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    wheel.handleRead();
+
+    EXPECT_EQ(replacementCallbackCount, 1);
+}
+
+TEST(TcpServerTest, stopFromAnotherThreadClosesListenerButKeepsExistingConnection) {
     const int probe = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     ASSERT_GE(probe, 0);
 
@@ -105,6 +281,8 @@ TEST(TcpServerTest, echoesPayloadAndHandlesPeerDisconnect) {
 
     std::promise<EventLoop *> loopPromise;
     auto loopReady = loopPromise.get_future();
+    std::promise<TcpServer *> serverPromise;
+    auto serverReady = serverPromise.get_future();
     std::promise<void> peerDisconnectedPromise;
     auto peerDisconnected = peerDisconnectedPromise.get_future();
 
@@ -112,10 +290,12 @@ TEST(TcpServerTest, echoesPayloadAndHandlesPeerDisconnect) {
         EventLoop loop;
         TcpServer server(&loop, InetAddress(port), "EventLoopTestEcho");
         server.setThreadNum(0);
+        std::string firstConnectionName;
         server.setConnectionCallbck([&](const TcpConnectionPtr &connection) {
-            if (!connection->connected()) {
+            if (connection->connected()) {
+                if (firstConnectionName.empty()) firstConnectionName = connection->name();
+            } else if (connection->name() == firstConnectionName) {
                 peerDisconnectedPromise.set_value();
-                loop.quit();
             }
         });
         server.setMessageCallback([](const TcpConnectionPtr &connection, Buffer *buffer, Timestamp) {
@@ -123,40 +303,78 @@ TEST(TcpServerTest, echoesPayloadAndHandlesPeerDisconnect) {
         });
         server.start();
         loopPromise.set_value(&loop);
+        serverPromise.set_value(&server);
         loop.loop();
     });
 
     EventLoop *loop = loopReady.get();
+    TcpServer *server = serverReady.get();
     const int client = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    ASSERT_GE(client, 0);
+    bool connected = false;
+    bool echoedBeforeStop = false;
+    bool echoedAfterStop = false;
+    bool stoppedInTime = false;
+    bool acceptedAfterStop = false;
+
     timeval timeout{2, 0};
-    ASSERT_EQ(::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)), 0);
+    if (client >= 0) {
+        (void)::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    }
 
     sockaddr_in serverAddress{};
     serverAddress.sin_family = AF_INET;
     serverAddress.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     serverAddress.sin_port = htons(port);
-    const bool connected = ::connect(client, reinterpret_cast<sockaddr *>(&serverAddress), sizeof(serverAddress)) == 0;
-    const std::string payload = "event-loop-echo";
-    const ssize_t sent = connected ? ::send(client, payload.data(), payload.size(), 0) : -1;
-
-    std::string echoed;
-    char bytes[64];
-    while (sent == static_cast<ssize_t>(payload.size()) && echoed.size() < payload.size()) {
-        const ssize_t received = ::recv(client, bytes, sizeof(bytes), 0);
-        if (received <= 0) break;
-        echoed.append(bytes, static_cast<size_t>(received));
+    if (client >= 0) {
+        connected = ::connect(client, reinterpret_cast<sockaddr *>(&serverAddress), sizeof(serverAddress)) == 0;
     }
 
-    ::shutdown(client, SHUT_WR);
-    ::close(client);
-    if (!connected || sent != static_cast<ssize_t>(payload.size())) loop->quit();
+    auto roundTrip = [](int fd, const std::string &payload) {
+        if (fd < 0 || ::send(fd, payload.data(), payload.size(), 0) != static_cast<ssize_t>(payload.size())) {
+            return false;
+        }
+        std::string echoed;
+        char bytes[64];
+        while (echoed.size() < payload.size()) {
+            const ssize_t received = ::recv(fd, bytes, sizeof(bytes), 0);
+            if (received <= 0) return false;
+            echoed.append(bytes, static_cast<size_t>(received));
+        }
+        return echoed == payload;
+    };
+    if (connected) echoedBeforeStop = roundTrip(client, "before-stop");
 
-    const bool observedDisconnect = peerDisconnected.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+    server->stop();
+    std::promise<void> stopAppliedPromise;
+    auto stopApplied = stopAppliedPromise.get_future();
+    loop->queueInLoop([&] { stopAppliedPromise.set_value(); });
+    stoppedInTime = stopApplied.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+
+    int secondClient = -1;
+    if (stoppedInTime) {
+        secondClient = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (secondClient >= 0) {
+            acceptedAfterStop = ::connect(secondClient, reinterpret_cast<sockaddr *>(&serverAddress), sizeof(serverAddress)) == 0;
+        }
+    }
+    if (connected && stoppedInTime) echoedAfterStop = roundTrip(client, "after-stop");
+
+    if (secondClient >= 0) ::close(secondClient);
+    if (client >= 0) {
+        (void)::shutdown(client, SHUT_WR);
+        ::close(client);
+    }
+
+    const bool observedDisconnect = connected && peerDisconnected.wait_for(std::chrono::seconds(3)) ==
+                                                   std::future_status::ready;
+    loop->quit();
     serverThread.join();
 
+    EXPECT_GE(client, 0);
     EXPECT_TRUE(connected);
-    EXPECT_EQ(sent, static_cast<ssize_t>(payload.size()));
-    EXPECT_EQ(echoed, payload);
+    EXPECT_TRUE(echoedBeforeStop);
+    EXPECT_TRUE(stoppedInTime);
+    EXPECT_FALSE(acceptedAfterStop);
+    EXPECT_TRUE(echoedAfterStop);
     EXPECT_TRUE(observedDisconnect);
 }

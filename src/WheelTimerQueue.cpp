@@ -24,11 +24,12 @@ int createTimerfd() {
 }
 } // namespace
 
-WheelTimerQueue::WheelTimerQueue(EventLoop *loop)
+WheelTimerQueue::WheelTimerQueue(EventLoop *loop, TickClock tickClock)
     : loop_(loop),
       firstLevel_(kFirstLevelSize),
       secondLevel_(kSecondLevelSize),
       thirdLevel_(kThirdLevelSize),
+      tickClock_(std::move(tickClock)),
       currentTick_(getCurrentTick()),
       timerfd_(createTimerfd()),
       timerfdChannel_(new Channel(loop, timerfd_)) {
@@ -51,6 +52,10 @@ WheelTimerQueue::~WheelTimerQueue() {
 }
 
 int64_t WheelTimerQueue::getCurrentTick() const {
+    if (tickClock_)
+    {
+        return tickClock_();
+    }
     return Timestamp::now().microSecondsSinceEpoch() / 1000;
 }
 
@@ -91,9 +96,11 @@ TimerId WheelTimerQueue::addTimer(TimerCallback cb, Timestamp when, double inter
 }
 
 void WheelTimerQueue::addTimerInLoop(Timer *timer) {
-    int64_t nowTicks = getCurrentTick();
     int64_t expirTicks = timer->expiration().microSecondsSinceEpoch() / 1000;
-    int64_t delay = expirTicks - nowTicks;
+    // Bucket placement follows the wheel's logical tick. If the event loop is
+    // behind wall time, using wall-time delay here can place a future timer in
+    // a bucket that the catch-up pass is about to consume.
+    int64_t delay = expirTicks - currentTick_;
     if (delay < 0)
     {
         delay = 0;
@@ -102,26 +109,26 @@ void WheelTimerQueue::addTimerInLoop(Timer *timer) {
     {
         int solt = static_cast<int>((currentTick_ + delay) % kFirstLevelSize);
         firstLevel_[solt].push_back(timer);
-        timerLocation_[timer] = {1, solt, --firstLevel_[solt].end()};
+        timerLocation_[timer] = {timer->sequence(), 1, solt, --firstLevel_[solt].end()};
     } else if (delay < kSecondLevelSize * kFirstLevelSize)
     {
         int64_t sec = delay / kFirstLevelSize;
         int solt = static_cast<int>((currentTick_ / kFirstLevelSize + sec) % kSecondLevelSize);
         secondLevel_[solt].push_back(timer);
-        timerLocation_[timer] = {2, solt, --secondLevel_[solt].end()};
+        timerLocation_[timer] = {timer->sequence(), 2, solt, --secondLevel_[solt].end()};
     } else if (delay < kThirdLevelSize * kSecondLevelSize * kFirstLevelSize)
     {
         int64_t min = delay / (kFirstLevelSize * kSecondLevelSize);
         int slot = static_cast<int>((currentTick_ / (kFirstLevelSize * kSecondLevelSize) + min) % kThirdLevelSize);
         thirdLevel_[slot].push_back(timer);
-        timerLocation_[timer] = {3, slot, --thirdLevel_[slot].end()};
+        timerLocation_[timer] = {timer->sequence(), 3, slot, --thirdLevel_[slot].end()};
 
     } else
     {
         int slot = static_cast<int>((currentTick_ / (kFirstLevelSize * kSecondLevelSize) + kThirdLevelSize - 1) %
                                     kThirdLevelSize);
         thirdLevel_[slot].push_back(timer);
-        timerLocation_[timer] = {3, slot, --thirdLevel_[slot].end()};
+        timerLocation_[timer] = {timer->sequence(), 3, slot, --thirdLevel_[slot].end()};
     }
     resetTimerfd();
 }
@@ -130,12 +137,15 @@ void WheelTimerQueue::cancel(TimerId timerId) {
     loop_->runInLoop([this, timerId] {
         Timer *timer = timerId.timer_;
         auto it = timerLocation_.find(timer);
-        if (it != timerLocation_.end())
+        if (it != timerLocation_.end() && it->second.sequence == timerId.sequence_)
         {
             const auto &loc = it->second;
             // 根据层级 + 槽位 + 迭代器，直接删除节点 O(1)
             switch (loc.level)
             {
+            case 0:
+                expiredTimers_.erase(loc.it);
+                break;
             case 1:
                 firstLevel_[loc.slot].erase(loc.it);
                 break;
@@ -148,7 +158,8 @@ void WheelTimerQueue::cancel(TimerId timerId) {
             }
             timerLocation_.erase(it); // 从哈希表删除映射
             delete timer;             // 释放定时器对象
-        } else if (timer == callingTimer_) {
+        } else if (timer == callingTimer_ && callingTimer_ != nullptr &&
+                   callingTimer_->sequence() == timerId.sequence_) {
             callingTimerCancelled_ = true;
         }
     });
@@ -161,13 +172,34 @@ void WheelTimerQueue::handleRead() {
 
     while (currentTick_ < nowTicks)
     {
+        if (currentTick_ % (kFirstLevelSize * kSecondLevelSize) == 0)
+        {
+            int thirdSlot = static_cast<int>((currentTick_ / (kFirstLevelSize * kSecondLevelSize)) % kThirdLevelSize);
+            cascade(thirdLevel_, thirdSlot, kFirstLevelSize * kSecondLevelSize);
+        }
+        if (currentTick_ % kFirstLevelSize == 0)
+        {
+            int secondSlot = static_cast<int>((currentTick_ / kFirstLevelSize) % kSecondLevelSize);
+            cascade(secondLevel_, secondSlot, kFirstLevelSize);
+        }
+
         int slot = static_cast<int>(currentTick_ % kFirstLevelSize);
         auto &bucket = firstLevel_[slot];
 
-        for (auto it = bucket.begin(); it != bucket.end();)
+        while (!bucket.empty() || !expiredTimers_.empty())
         {
+            if (expiredTimers_.empty())
+            {
+                expiredTimers_.splice(expiredTimers_.end(), bucket);
+                for (auto it = expiredTimers_.begin(); it != expiredTimers_.end(); ++it)
+                {
+                    timerLocation_[*it] = {(*it)->sequence(), 0, 0, it};
+                }
+            }
+
+            auto it = expiredTimers_.begin();
             Timer *timer = *it;
-            it = bucket.erase(it);
+            expiredTimers_.erase(it);
             timerLocation_.erase(timer);
             callingTimer_ = timer;
             callingTimerCancelled_ = false;
@@ -183,16 +215,6 @@ void WheelTimerQueue::handleRead() {
             {
                 delete timer;
             }
-        }
-        if ((currentTick_ + 1) % kFirstLevelSize == 0)
-        {
-            int secondSlot = static_cast<int>((currentTick_ / kFirstLevelSize) % kSecondLevelSize);
-            cascade(secondLevel_, secondSlot, kFirstLevelSize);
-        }
-        if ((currentTick_ + 1) % (kFirstLevelSize * kSecondLevelSize) == 0)
-        {
-            int thirdSlot = static_cast<int>((currentTick_ / (kFirstLevelSize * kSecondLevelSize)) % kThirdLevelSize);
-            cascade(thirdLevel_, thirdSlot, kFirstLevelSize * kSecondLevelSize);
         }
 
         // 时间前进 1ms
@@ -214,20 +236,20 @@ void WheelTimerQueue::cascade(std::vector<std::list<Timer *>> &whell, int slot, 
         {
             int newSlot = static_cast<int>((currentTick_ + remain) % kFirstLevelSize);
             firstLevel_[newSlot].push_back(timer);
-            timerLocation_[timer] = {1, newSlot, --firstLevel_[newSlot].end()};
+            timerLocation_[timer] = {timer->sequence(), 1, newSlot, --firstLevel_[newSlot].end()};
         } else if (remain < kFirstLevelSize * kSecondLevelSize)
         {
             int64_t sec = remain / kFirstLevelSize;
             int newSlot = static_cast<int>((currentTick_ / kFirstLevelSize + sec) % kSecondLevelSize);
             secondLevel_[newSlot].push_back(timer);
-            timerLocation_[timer] = {2, newSlot, --secondLevel_[newSlot].end()};
+            timerLocation_[timer] = {timer->sequence(), 2, newSlot, --secondLevel_[newSlot].end()};
         } else
         {
             int64_t min = remain / (kFirstLevelSize * kSecondLevelSize);
             int newSlot =
                 static_cast<int>((currentTick_ / (kFirstLevelSize * kSecondLevelSize) + min) % kThirdLevelSize);
             thirdLevel_[newSlot].push_back(timer);
-            timerLocation_[timer] = {3, newSlot, --thirdLevel_[newSlot].end()};
+            timerLocation_[timer] = {timer->sequence(), 3, newSlot, --thirdLevel_[newSlot].end()};
         }
     }
     bucket.clear();

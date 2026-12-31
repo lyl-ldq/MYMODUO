@@ -5,6 +5,7 @@
 #include <list>
 #include <unordered_map>
 #include <memory>
+#include <functional>
 
 class EventLoop;
 class Timer;
@@ -12,7 +13,8 @@ class TimerId;
 
 class WheelTimerQueue : public TimerQueueInterface {
 public:
-    explicit WheelTimerQueue(EventLoop *loop);
+    using TickClock = std::function<int64_t()>;
+    explicit WheelTimerQueue(EventLoop *loop, TickClock tickClock = {});
     ~WheelTimerQueue() override;
 
     TimerId addTimer(TimerCallback cb, Timestamp when, double interval) override;
@@ -28,6 +30,7 @@ private:
     static const int kThirdLevelSize = 60;
 
     struct TimerLocation {
+        int64_t sequence;
         int level;
         int slot;
         std::list<Timer *>::iterator it;
@@ -38,9 +41,11 @@ private:
     std::vector<std::list<Timer *>> secondLevel_;
     std::vector<std::list<Timer *>> thirdLevel_;
 
+    TickClock tickClock_;
     int64_t currentTick_;
 
     std::unordered_map<Timer *, TimerLocation> timerLocation_;
+    std::list<Timer *> expiredTimers_;
     Timer *callingTimer_{nullptr};
     bool callingTimerCancelled_{false};
 
