@@ -6,7 +6,7 @@ on:
 
 jobs:
   build:
-    # GitHub Actions 支持 Ubuntu 26.04；本机 WSL 也是 Ubuntu 26.04。CI 尚未实际运行。
+    # 最近一次运行对应 commit 21a9b140d38398722e4bb5d5675a0838048caa92 且成功；后续提交仍需单独核验。
     runs-on: ubuntu-26.04
     steps:
       - name: Check out repository

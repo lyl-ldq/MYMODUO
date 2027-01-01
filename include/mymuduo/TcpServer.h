@@ -33,8 +33,7 @@ public:
     void setWriteCompleteCallback(const WriteCompleteCallback &cb) { writeCompleteCallback_ = cb; }
 
     void start();
-    // Asynchronously stop accepting new connections. Keep the server alive
-    // until the base EventLoop has processed the queued stop operation.
+    // 异步停止接收新连接；基 EventLoop 处理完排队的停止操作前，调用方需保持服务端对象存活。
     void stop();
 
 private:
@@ -59,6 +58,7 @@ private:
     ThreadInitCallback threadInitCallback_;
 
     std::atomic_int32_t started_;
+    // 记录停止状态，确保关闭操作只提交一次且停止后不再启动监听。
     std::atomic_bool stopping_;
 
     int nextConnId_;

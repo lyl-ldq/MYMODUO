@@ -120,6 +120,7 @@ void TimerQueue::handleRead() {
     callinExpiredTimers_ = true;
     cancelingTimers_.clear();
 
+    // 到期批次已整体取出；每次运行前检查它是否被此前的回调取消。
     for (const Entry &it : expired)
     {
         ActiveTimer timer(it.second, it.second->sequence());

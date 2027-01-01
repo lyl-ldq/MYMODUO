@@ -51,7 +51,7 @@ cmake --build build-stage-a-gcc13 --parallel 2
 
 ## 阶段 B 本机回归与探索性采样（2026-12-31）
 
-- 环境：Ubuntu 26.04 LTS / WSL2，GCC 13.4.0，C++20；GitHub Actions workflow 配置 `ubuntu-26.04`，但远端 Actions 尚未运行。
+- 环境：Ubuntu 26.04 LTS / WSL2，GCC 13.4.0，C++20；GitHub Actions workflow 配置 `ubuntu-26.04`。最近一次远端 run `52951665571` 对应 commit `21a9b140d38398722e4bb5d5675a0838048caa92`，结论 `success`；详见 `docs/phase2-handoff.md`。原始 job 日志未能读取（API HTTP 403），故不补逐条 CTest 计数。
 - CI 等价构建先以 GCC 13 从 `/usr/src/googletest` 构建并安装 GoogleTest 到 `build-ci-gtest-prefix`，随后用该 prefix 配置项目，避免系统预编译 GoogleTest 与 GCC 13 运行库不兼容。
 - GCC 13 Debug 普通测试和 ASan+UBSan 测试，默认 timer 与 `MUDUO_TIMER_TYPE=wheel` 各 10/10 通过。实际命令：
   ```bash

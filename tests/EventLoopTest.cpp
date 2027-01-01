@@ -93,6 +93,7 @@ TEST(EventLoopTest, timersFireAndRepeatingTimerCanBeCancelled) {
     EXPECT_EQ(cancelledCount, 0);
 }
 
+// 验证同一到期批次中，先执行的回调能取消尚未开始的后续定时器。
 TEST(EventLoopTest, callbackCanCancelAnotherExpiredTimerBeforeItStarts) {
     std::promise<std::pair<int, int>> resultPromise;
     auto result = resultPromise.get_future();
@@ -115,7 +116,7 @@ TEST(EventLoopTest, callbackCanCancelAnotherExpiredTimerBeforeItStarts) {
             loop.quit();
         });
 
-        // Let both timers expire before the event loop collects its expired batch.
+        // 让两个定时器都到期后再启动事件循环，以便它们进入同一到期批次。
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         loop.loop();
     });
@@ -127,6 +128,7 @@ TEST(EventLoopTest, callbackCanCancelAnotherExpiredTimerBeforeItStarts) {
     EXPECT_EQ(cancelledCount, 0);
 }
 
+// 验证重复回调开始后收到取消请求时，本次回调完成但不会再次调度。
 TEST(EventLoopTest, cancellationAfterRepeatingCallbackStartsAllowsItToFinish) {
     std::promise<std::pair<EventLoop *, TimerId>> readyPromise;
     auto ready = readyPromise.get_future();
@@ -156,7 +158,7 @@ TEST(EventLoopTest, cancellationAfterRepeatingCallbackStartsAllowsItToFinish) {
     if (entered) {
         loop->cancle(timer);
         loop->queueInLoop([&] {
-            // This runs after cancellation and after the already-entered callback returns.
+            // 此任务在取消生效且已进入的回调返回后运行。
             finishedPromise.set_value(callbackCount.load());
             loop->quit();
         });
@@ -173,6 +175,7 @@ TEST(EventLoopTest, cancellationAfterRepeatingCallbackStartsAllowsItToFinish) {
     if (finishedInTime) EXPECT_EQ(finished.get(), 1);
 }
 
+// 验证跨越一级、二级和三级时间轮边界时，级联后的定时器均按期触发。
 TEST(WheelTimerQueueTest, cascadesAcrossFirstSecondAndThirdLevelBoundaries) {
     constexpr int64_t firstLevelSize = 1 << 10;
     constexpr int64_t thirdLevelSpan = firstLevelSize * 60;
@@ -200,6 +203,7 @@ TEST(WheelTimerQueueTest, cascadesAcrossFirstSecondAndThirdLevelBoundaries) {
     EXPECT_EQ(thirdLevelCount, 1);
 }
 
+// 验证同一到期槽位中的回调可取消紧随其后的定时器。
 TEST(WheelTimerQueueTest, callbackCanCancelNextTimerInSameBucket) {
     int64_t fakeNow = Timestamp::now().microSecondsSinceEpoch() / 1000;
     EventLoop loop;
@@ -223,13 +227,14 @@ TEST(WheelTimerQueueTest, callbackCanCancelNextTimerInSameBucket) {
     EXPECT_EQ(cancelledCount, 0);
 }
 
+// 验证事件循环滞后时，新加入的未来定时器不会因追赶 tick 而提前触发。
 TEST(WheelTimerQueueTest, addingTimerAfterLoopDelayDoesNotFireEarly) {
     int64_t fakeNow = Timestamp::now().microSecondsSinceEpoch() / 1000;
     EventLoop loop;
     WheelTimerQueue wheel(&loop, [&fakeNow] { return fakeNow; });
     int callbackCount = 0;
 
-    fakeNow += 100; // Simulate a loop whose logical wheel tick has not caught up.
+    fakeNow += 100; // 模拟外部时间已前进、时间轮逻辑游标尚未追上的情况。
     wheel.addTimer([&] { ++callbackCount; }, Timestamp((fakeNow + 10) * 1000), 0.0);
 
     fakeNow += 5;
@@ -243,6 +248,7 @@ TEST(WheelTimerQueueTest, addingTimerAfterLoopDelayDoesNotFireEarly) {
     EXPECT_EQ(callbackCount, 1);
 }
 
+// 验证已过期的旧 TimerId 不会取消后续定时器。
 TEST(WheelTimerQueueTest, staleTimerIdDoesNotCancelLaterTimer) {
     int64_t fakeNow = Timestamp::now().microSecondsSinceEpoch() / 1000;
     EventLoop loop;
@@ -265,6 +271,7 @@ TEST(WheelTimerQueueTest, staleTimerIdDoesNotCancelLaterTimer) {
     EXPECT_EQ(replacementCallbackCount, 1);
 }
 
+// 验证跨线程停止会关闭监听入口，但保留已建立连接直到对端断开。
 TEST(TcpServerTest, stopFromAnotherThreadClosesListenerButKeepsExistingConnection) {
     const int probe = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     ASSERT_GE(probe, 0);
@@ -329,6 +336,7 @@ TEST(TcpServerTest, stopFromAnotherThreadClosesListenerButKeepsExistingConnectio
         connected = ::connect(client, reinterpret_cast<sockaddr *>(&serverAddress), sizeof(serverAddress)) == 0;
     }
 
+    // 向 fd 发送 payload 并完整读取回显；仅当内容一致时返回 true。
     auto roundTrip = [](int fd, const std::string &payload) {
         if (fd < 0 || ::send(fd, payload.data(), payload.size(), 0) != static_cast<ssize_t>(payload.size())) {
             return false;

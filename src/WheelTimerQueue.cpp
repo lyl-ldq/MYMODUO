@@ -52,6 +52,7 @@ WheelTimerQueue::~WheelTimerQueue() {
 }
 
 int64_t WheelTimerQueue::getCurrentTick() const {
+    // 优先使用注入时钟；未注入时按系统时间换算为毫秒 tick。
     if (tickClock_)
     {
         return tickClock_();
@@ -97,9 +98,7 @@ TimerId WheelTimerQueue::addTimer(TimerCallback cb, Timestamp when, double inter
 
 void WheelTimerQueue::addTimerInLoop(Timer *timer) {
     int64_t expirTicks = timer->expiration().microSecondsSinceEpoch() / 1000;
-    // Bucket placement follows the wheel's logical tick. If the event loop is
-    // behind wall time, using wall-time delay here can place a future timer in
-    // a bucket that the catch-up pass is about to consume.
+    // 按时间轮逻辑游标计算槽位；若改用外部时间计算延迟，追赶过程可能提前取走仍未到期定时器所在的槽位。
     int64_t delay = expirTicks - currentTick_;
     if (delay < 0)
     {
@@ -137,6 +136,7 @@ void WheelTimerQueue::cancel(TimerId timerId) {
     loop_->runInLoop([this, timerId] {
         Timer *timer = timerId.timer_;
         auto it = timerLocation_.find(timer);
+        // 指针映射存在且序列号一致时才可操作，防止旧句柄影响复用同一地址的新定时器。
         if (it != timerLocation_.end() && it->second.sequence == timerId.sequence_)
         {
             const auto &loc = it->second;
@@ -144,6 +144,7 @@ void WheelTimerQueue::cancel(TimerId timerId) {
             switch (loc.level)
             {
             case 0:
+                // level 0 表示定时器已从时间轮移入当前到期批次。
                 expiredTimers_.erase(loc.it);
                 break;
             case 1:
@@ -160,6 +161,7 @@ void WheelTimerQueue::cancel(TimerId timerId) {
             delete timer;             // 释放定时器对象
         } else if (timer == callingTimer_ && callingTimer_ != nullptr &&
                    callingTimer_->sequence() == timerId.sequence_) {
+            // 当前回调不能中断；记录取消请求，回调返回后不再重排。
             callingTimerCancelled_ = true;
         }
     });
@@ -172,6 +174,7 @@ void WheelTimerQueue::handleRead() {
 
     while (currentTick_ < nowTicks)
     {
+        // 在消费当前一级槽位前先级联上层槽位，确保边界 tick 上新下移的定时器能及时处理。
         if (currentTick_ % (kFirstLevelSize * kSecondLevelSize) == 0)
         {
             int thirdSlot = static_cast<int>((currentTick_ / (kFirstLevelSize * kSecondLevelSize)) % kThirdLevelSize);
@@ -186,6 +189,7 @@ void WheelTimerQueue::handleRead() {
         int slot = static_cast<int>(currentTick_ % kFirstLevelSize);
         auto &bucket = firstLevel_[slot];
 
+        // 先分离到期批次，回调中取消同批后续项时可通过保存的迭代器直接删除。
         while (!bucket.empty() || !expiredTimers_.empty())
         {
             if (expiredTimers_.empty())

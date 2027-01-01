@@ -48,6 +48,7 @@ void TcpServer::setThreadNum(int numThread) {
     threadPoll_->setThreadNum(numThread);
 }
 void TcpServer::start() {
+    // 停止请求发出后禁止重新启动；started_ 只允许首次调用启动监听。
     if (!stopping_.load() && started_++ == 0)
     {
         threadPoll_->start(threadInitCallback_);
@@ -56,13 +57,13 @@ void TcpServer::start() {
 }
 
 void TcpServer::stop() {
+    // 原子交换使重复 stop 只排队一次关闭操作。
     if (stopping_.exchange(true))
     {
         return;
     }
 
-    // Always defer destruction: stop() can be called from the accept callback
-    // itself, where immediately destroying Acceptor would invalidate its stack.
+    // 必须延后销毁：stop() 可能在 accept 回调中调用，立即销毁 Acceptor 会使其当前调用栈失效。
     loop_->queueInLoop([this] { acceptor_.reset(); });
 }
 
